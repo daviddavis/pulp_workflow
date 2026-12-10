@@ -507,14 +507,22 @@ class WorkflowRunCallback(BaseModel):
 
     Each run gets its own row per fired :class:`WorkflowCallback`, so a periodic workflow's runs
     each retain their own ``dispatched_task`` instead of sharing one on the workflow definition.
+
+    ``callback_service`` and ``callback_type`` are recorded on the row itself so that a run's
+    callback history survives detaching the callback from the workflow (``workflow_callback``
+    becomes null) or force-removing the callback service (``callback_service`` becomes null).
     """
 
     workflow_run = models.ForeignKey(
         WorkflowRun, related_name="callbacks", on_delete=models.CASCADE
     )
     workflow_callback = models.ForeignKey(
-        WorkflowCallback, related_name="run_callbacks", on_delete=models.CASCADE
+        WorkflowCallback, null=True, related_name="run_callbacks", on_delete=models.SET_NULL
     )
+    callback_service = models.ForeignKey(
+        CallbackService, null=True, related_name="+", on_delete=models.SET_NULL
+    )
+    callback_type = models.TextField(choices=CALLBACK_TYPE_CHOICES)
     dispatched_task = models.ForeignKey(
         "core.Task",
         null=True,

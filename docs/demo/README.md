@@ -130,6 +130,16 @@ The callback task ending in `completed` means `curl -fsS` got a 2xx from the
 webhook:
 
 ```bash
-CB_TASK_HREF=$(http :5001"$WF_HREF" | jq -r '.callbacks[0].dispatched_task')
+CB_TASK_HREF=$(http :5001"$RUN_HREF" | jq -r '.callbacks[0].dispatched_task')
 http :5001"$CB_TASK_HREF" | jq '{name, state, error}'
+```
+
+## 6. Clean up
+
+The callback service is still attached to the workflow, so removing it needs
+`--force`, which detaches it from every workflow first. (To detach it from just
+this workflow, `POST` the same `callbacks` entry to `"$WF_HREF"remove_callback/`.)
+
+```bash
+oci-env pulpcore-manager remove-callback-service demo-messaging-notify --force
 ```

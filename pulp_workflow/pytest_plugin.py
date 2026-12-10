@@ -116,8 +116,10 @@ def callback_service_factory(workflow_bindings):
     yield _create_callback_service
 
     for name in reversed(created):
+        # --force detaches the service from workflows that still use it (workflows are only
+        # canceled at teardown, never deleted).
         subprocess.run(
-            ("pulpcore-manager", "remove-callback-service", name),
+            ("pulpcore-manager", "remove-callback-service", name, "--force", "--timeout", "60"),
             capture_output=True,
             check=False,
         )

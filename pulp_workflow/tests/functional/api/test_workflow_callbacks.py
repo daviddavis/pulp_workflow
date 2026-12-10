@@ -7,11 +7,13 @@ script via environment variables; the test sets a ``email=user@example.com`` lab
 the ``PULP_WORKFLOW_LABEL_EMAIL`` path.
 """
 
+import subprocess
 import uuid
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from pulpcore.plugin.util import extract_pk
+from pulp_workflow.tests.functional.utils import extract_pk
 
 
 def test_workflow_with_callback_on_sync(
@@ -152,3 +154,89 @@ def test_workflow_callback_invalid_type_rejected(workflow_bindings, callback_ser
                 ],
             }
         )
+
+
+def _remove_callback_service(name, *extra):
+    return subprocess.run(
+        ("pulpcore-manager", "remove-callback-service", name, *extra),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _future():
+    return datetime.now(timezone.utc) + timedelta(days=365)
+
+
+def test_add_and_remove_callback_on_existing_workflow(
+    workflow_bindings, workflow_factory, callback_service_factory, monitor_task
+):
+    """Callbacks can be attached to and detached from a workflow after it is created."""
+    callback_service = callback_service_factory()
+    workflow = workflow_factory(start_time=_future())
+    assert workflow.callbacks == []
+    body = {"callback_service": callback_service.pulp_href, "callback_type": "failed"}
+
+    monitor_task(workflow_bindings.WorkflowsApi.add_callback(workflow.pulp_href, body).task)
+    wf = workflow_bindings.WorkflowsApi.read(workflow.pulp_href)
+    assert [(cb.callback_service, cb.callback_type) for cb in wf.callbacks] == [
+        (callback_service.pulp_href, "failed")
+    ]
+
+    # Attaching the same (service, type) again is rejected up front.
+    with pytest.raises(workflow_bindings.ApiException) as exc:
+        workflow_bindings.WorkflowsApi.add_callback(workflow.pulp_href, body)
+    assert exc.value.status == 400
+
+    monitor_task(workflow_bindings.WorkflowsApi.remove_callback(workflow.pulp_href, body).task)
+    wf = workflow_bindings.WorkflowsApi.read(workflow.pulp_href)
+    assert wf.callbacks == []
+
+    # Detaching a callback that is not attached is rejected up front.
+    with pytest.raises(workflow_bindings.ApiException) as exc:
+        workflow_bindings.WorkflowsApi.remove_callback(workflow.pulp_href, body)
+    assert exc.value.status == 400
+
+
+def test_detach_callback_preserves_run_history(
+    workflow_bindings, workflow_factory, callback_service_factory, monitor_task, monitor_workflow
+):
+    """A run keeps its callback history after the callback is detached from the workflow."""
+    callback_service = callback_service_factory()
+    body = {"callback_service": callback_service.pulp_href, "callback_type": "finished"}
+    workflow = workflow_factory(callbacks=[body])
+    run = monitor_workflow(workflow.pulp_href)
+
+    monitor_task(workflow_bindings.WorkflowsApi.remove_callback(workflow.pulp_href, body).task)
+
+    run = workflow_bindings.WorkflowRunsApi.read(run.pulp_href)
+    assert len(run.callbacks) == 1
+    assert run.callbacks[0].callback_service == callback_service.pulp_href
+    assert run.callbacks[0].callback_type == "finished"
+    assert run.callbacks[0].dispatched_task is not None
+
+
+def test_force_remove_callback_service(
+    workflow_bindings, workflow_factory, callback_service_factory, monitor_workflow
+):
+    """An attached service can only be removed with --force, which detaches it first."""
+    callback_service = callback_service_factory()
+    workflow = workflow_factory(
+        callbacks=[{"callback_service": callback_service.pulp_href, "callback_type": "finished"}]
+    )
+    run = monitor_workflow(workflow.pulp_href)
+
+    result = _remove_callback_service(callback_service.name)
+    assert result.returncode != 0
+    assert "--force" in result.stderr
+
+    result = _remove_callback_service(callback_service.name, "--force")
+    assert result.returncode == 0, result.stderr
+
+    assert workflow_bindings.CallbackServicesApi.list(name=callback_service.name).count == 0
+    assert workflow_bindings.WorkflowsApi.read(workflow.pulp_href).callbacks == []
+    run = workflow_bindings.WorkflowRunsApi.read(run.pulp_href)
+    assert len(run.callbacks) == 1
+    assert run.callbacks[0].callback_service is None
+    assert run.callbacks[0].dispatched_task is not None

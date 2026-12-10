@@ -13,13 +13,12 @@ import uuid
 
 import pytest
 
-from pulpcore.plugin.util import extract_pk
-
 from pulp_workflow.pytest_plugin import (
     WORKFLOW_FINAL_STATES,
     WORKFLOW_SLEEP_TIME,
     WORKFLOW_TIMEOUT,
 )
+from pulp_workflow.tests.functional.utils import extract_pk
 
 
 def _latest_run(workflow_bindings, workflow_href):
