@@ -4,11 +4,13 @@ from django.db import transaction
 from django.utils import timezone
 from drf_spectacular.utils import extend_schema
 from rest_framework import mixins, status
+from rest_framework.decorators import action
 from rest_framework.response import Response
 
 from pulpcore.plugin.constants import TASK_FINAL_STATES, TASK_STATES
 from pulpcore.plugin.models import TaskSchedule
-from pulpcore.plugin.tasking import cancel_task_group
+from pulpcore.plugin.serializers import AsyncOperationResponseSerializer
+from pulpcore.plugin.tasking import cancel_task_group, dispatch
 from pulpcore.plugin.viewsets import (
     DATETIME_FILTER_OPTIONS,
     NAME_FILTER_OPTIONS,
@@ -16,12 +18,15 @@ from pulpcore.plugin.viewsets import (
     LabelFilter,
     LabelsMixin,
     NamedModelViewSet,
+    OperationPostponedResponse,
     RolesMixin,
 )
 
+from pulp_workflow.app import tasks
 from pulp_workflow.app.models import CallbackService, Workflow, WorkflowRun
 from pulp_workflow.app.serializers import (
     CallbackServiceSerializer,
+    WorkflowCallbackActionSerializer,
     WorkflowCancelSerializer,
     WorkflowRunSerializer,
     WorkflowSerializer,
@@ -79,8 +84,9 @@ class WorkflowViewSet(
 
     A Workflow is a definition plus a schedule; it is immutable after creation except that it
     may be *stopped* (PATCH with ``{"state": "canceled"}``), which removes its schedule and
-    cancels any in-flight runs. To change a workflow, stop it and create a new one. Individual
-    executions are exposed as ``WorkflowRun`` resources.
+    cancels any in-flight runs, and that callbacks may be attached or detached with the
+    ``add_callback`` and ``remove_callback`` actions. To otherwise change a workflow, stop it and
+    create a new one. Individual executions are exposed as ``WorkflowRun`` resources.
     """
 
     queryset = Workflow.annotate_schedule(Workflow.objects.all()).prefetch_related(
@@ -109,6 +115,8 @@ class WorkflowViewSet(
                     "create",
                     "update",
                     "partial_update",
+                    "add_callback",
+                    "remove_callback",
                     "set_label",
                     "unset_label",
                     "list_roles",
@@ -139,7 +147,57 @@ class WorkflowViewSet(
     def get_serializer_class(self):
         if self.action == "partial_update":
             return WorkflowCancelSerializer
+        if self.action in ("add_callback", "remove_callback"):
+            return WorkflowCallbackActionSerializer
         return super().get_serializer_class()
+
+    def _dispatch_callback_change(self, request, task_func, attach):
+        workflow = self.get_object()
+        serializer = self.get_serializer(
+            data=request.data,
+            context={**self.get_serializer_context(), "workflow": workflow, "attach": attach},
+        )
+        serializer.is_valid(raise_exception=True)
+        service = serializer.validated_data["callback_service"]
+        # Exclusive on the workflow so callbacks already dispatched for it (which hold a shared
+        # lock on it) finish before the change applies. Shared on the service to serialize with
+        # its force-removal.
+        task = dispatch(
+            task_func,
+            kwargs={
+                "workflow_pk": str(workflow.pk),
+                "callback_service_pk": str(service.pk),
+                "callback_type": serializer.validated_data["callback_type"],
+            },
+            exclusive_resources=[workflow],
+            shared_resources=[service],
+        )
+        return OperationPostponedResponse(task, request)
+
+    @extend_schema(
+        description=(
+            "Trigger an asynchronous task to attach a callback service to an existing workflow "
+            "for a lifecycle event. The change applies to runs that reach that event afterwards."
+        ),
+        summary="Add a callback to a workflow",
+        responses={202: AsyncOperationResponseSerializer},
+    )
+    @action(detail=True, methods=["post"])
+    def add_callback(self, request, pk=None):
+        return self._dispatch_callback_change(request, tasks.add_workflow_callback, attach=True)
+
+    @extend_schema(
+        description=(
+            "Trigger an asynchronous task to detach a callback service from an existing workflow. "
+            "Callbacks already dispatched for the workflow finish first, and past runs keep their "
+            "callback history."
+        ),
+        summary="Remove a callback from a workflow",
+        responses={202: AsyncOperationResponseSerializer},
+    )
+    @action(detail=True, methods=["post"])
+    def remove_callback(self, request, pk=None):
+        return self._dispatch_callback_change(request, tasks.remove_workflow_callback, attach=False)
 
     @extend_schema(
         description=(
@@ -284,7 +342,7 @@ class WorkflowRunViewSet(
         .select_related("workflow", "current_task", "task_group")
         .prefetch_related(
             "callbacks__dispatched_task",
-            "callbacks__workflow_callback__callback_service",
+            "callbacks__callback_service",
         )
     )
     endpoint_name = "runs"
@@ -370,7 +428,7 @@ class WorkflowRunListViewSet(
         .select_related("workflow", "current_task", "task_group")
         .prefetch_related(
             "callbacks__dispatched_task",
-            "callbacks__workflow_callback__callback_service",
+            "callbacks__callback_service",
         )
     )
     endpoint_name = "workflow-runs"

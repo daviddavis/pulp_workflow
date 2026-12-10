@@ -26,6 +26,8 @@ def test_access_policy_requires_change_for_write():
     write_stmt = policy["statements"][1]
     assert "create" in write_stmt["action"]
     assert "partial_update" in write_stmt["action"]
+    assert "add_callback" in write_stmt["action"]
+    assert "remove_callback" in write_stmt["action"]
     assert "change_workflow" in write_stmt["condition"]
 
 

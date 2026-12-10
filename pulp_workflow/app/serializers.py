@@ -200,6 +200,49 @@ class WorkflowCallbackSerializer(serializers.ModelSerializer):
         fields = ("callback_service", "callback_type")
 
 
+class WorkflowCallbackActionSerializer(serializers.Serializer):
+    """Request body for attaching or detaching a callback on an existing ``Workflow``.
+
+    The view passes the target workflow in the serializer context as ``workflow`` and whether the
+    callback is being attached (``attach=True``) or detached (``attach=False``).
+    """
+
+    callback_service = CallbackServiceRelatedField(
+        help_text=_("Href of the CallbackService to attach or detach."),
+    )
+    callback_type = serializers.ChoiceField(
+        choices=CALLBACK_TYPE_CHOICES,
+        help_text=_(
+            "The workflow lifecycle event that triggers the callback. The 'finished' type fires "
+            "on any non-canceled terminal state (completed, failed)."
+        ),
+    )
+
+    def validate(self, data):
+        workflow = self.context["workflow"]
+        service = data["callback_service"]
+        if service.pulp_domain_id != workflow.pulp_domain_id:
+            raise serializers.ValidationError(
+                {"callback_service": _("The callback service must be in the workflow's domain.")}
+            )
+        attached = WorkflowCallback.objects.filter(
+            workflow=workflow, callback_service=service, callback_type=data["callback_type"]
+        ).exists()
+        if self.context["attach"] and attached:
+            raise serializers.ValidationError(
+                _("Callback service {s!r} is already attached for {t!r}.").format(
+                    s=service.name, t=data["callback_type"]
+                )
+            )
+        if not self.context["attach"] and not attached:
+            raise serializers.ValidationError(
+                _("Callback service {s!r} is not attached for {t!r}.").format(
+                    s=service.name, t=data["callback_type"]
+                )
+            )
+        return data
+
+
 class WorkflowSerializer(ModelSerializer):
     """Serializer for Workflow with nested tasks.
 
@@ -336,13 +379,15 @@ class WorkflowRunCallbackSerializer(serializers.ModelSerializer):
     """A callback task dispatched for a single ``WorkflowRun``."""
 
     callback_service = RelatedField(
-        source="workflow_callback.callback_service",
         view_name="workflow-callback-services-detail",
         read_only=True,
-        help_text=_("Href of the CallbackService that was invoked."),
+        allow_null=True,
+        help_text=_(
+            "Href of the CallbackService that was invoked, or null if the service has since "
+            "been removed."
+        ),
     )
     callback_type = serializers.CharField(
-        source="workflow_callback.callback_type",
         read_only=True,
         help_text=_("The workflow lifecycle event that triggered this callback."),
     )

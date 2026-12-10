@@ -1,0 +1,1 @@
+Added `add_callback` and `remove_callback` endpoints to attach or detach callback services on existing workflows, and a `--force` option to the `remove-callback-service` management command that detaches a callback service from all workflows before removing it. Past workflow runs now keep their callback history after a callback is detached or its service is removed.

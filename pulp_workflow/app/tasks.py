@@ -12,6 +12,7 @@ from pulpcore.plugin.tasking import dispatch
 
 from pulp_workflow.app.models import (
     TRANSITION_CALLBACK_TYPES,
+    CallbackService,
     Workflow,
     WorkflowCallback,
     WorkflowRun,
@@ -128,15 +129,23 @@ def dispatch_workflow_callbacks(run, new_state):
     )
     for wfcb in callbacks:
         try:
+            # Shared locks on the workflow and the service let callbacks run concurrently with
+            # each other while serializing with attaching/detaching callbacks on the workflow
+            # (exclusive on the workflow) and force-removing the service (exclusive on it).
             child = dispatch(
                 run_callback,
                 kwargs={"workflow_callback_pk": str(wfcb.pk), "workflow_run_pk": str(run.pk)},
+                shared_resources=[run.workflow, wfcb.callback_service],
                 task_group=run.task_group,
             )
             WorkflowRunCallback.objects.get_or_create(
                 workflow_run=run,
                 workflow_callback=wfcb,
-                defaults={"dispatched_task": child},
+                defaults={
+                    "dispatched_task": child,
+                    "callback_service": wfcb.callback_service,
+                    "callback_type": wfcb.callback_type,
+                },
             )
         except Exception:
             _log.exception(
@@ -154,17 +163,69 @@ def run_callback(workflow_callback_pk, workflow_run_pk):
     workflow's name, pk, and labels exposed via ``PULP_WORKFLOW_*`` environment variables. Non-zero
     exit raises ``RuntimeError``, which marks this task as failed (visible via the run's
     ``WorkflowRunCallback.dispatched_task`` href on the WorkflowRun detail endpoint).
+
+    If the callback was detached from the workflow (or its service force-removed) after this task
+    was dispatched, there is nothing left to run, so the task logs and returns.
     """
-    wfcb = WorkflowCallback.objects.select_related("workflow", "callback_service").get(
-        pk=workflow_callback_pk
+    wfcb = (
+        WorkflowCallback.objects.select_related("workflow", "callback_service")
+        .filter(pk=workflow_callback_pk)
+        .first()
     )
-    run = WorkflowRun.objects.select_related("workflow").get(pk=workflow_run_pk)
+    if wfcb is None:
+        _log.info("WorkflowCallback %s no longer exists; skipping callback.", workflow_callback_pk)
+        return None
+    run = WorkflowRun.objects.select_related("workflow").filter(pk=workflow_run_pk).first()
+    if run is None:
+        _log.info("WorkflowRun %s no longer exists; skipping callback.", workflow_run_pk)
+        return None
     if wfcb.workflow_id != run.workflow_id:
         raise RuntimeError(
             f"WorkflowCallback {workflow_callback_pk} (workflow {wfcb.workflow_id}) does not "
             f"belong to WorkflowRun {workflow_run_pk} (workflow {run.workflow_id})."
         )
     return wfcb.callback_service.run(run)
+
+
+def add_workflow_callback(workflow_pk, callback_service_pk, callback_type):
+    """Attach a ``CallbackService`` to a workflow for ``callback_type``. Idempotent.
+
+    Dispatched with an exclusive lock on the workflow and a shared lock on the service, so it
+    waits for any of the workflow's in-flight callbacks and serializes with force-removal of the
+    service.
+    """
+    workflow = Workflow.objects.get(pk=workflow_pk)
+    service = CallbackService.objects.filter(pk=callback_service_pk).first()
+    if service is None:
+        raise RuntimeError(f"CallbackService {callback_service_pk} no longer exists.")
+    WorkflowCallback.objects.get_or_create(
+        workflow=workflow, callback_service=service, callback_type=callback_type
+    )
+
+
+def remove_workflow_callback(workflow_pk, callback_service_pk, callback_type):
+    """Detach a ``CallbackService`` from a workflow for ``callback_type``. Idempotent.
+
+    Dispatched with an exclusive lock on the workflow, so callbacks already dispatched for the
+    workflow finish first. Past runs keep their callback history (see ``WorkflowRunCallback``).
+    """
+    WorkflowCallback.objects.filter(
+        workflow_id=workflow_pk,
+        callback_service_id=callback_service_pk,
+        callback_type=callback_type,
+    ).delete()
+
+
+def remove_callback_service(callback_service_pk):
+    """Detach a ``CallbackService`` from every workflow and delete it.
+
+    Dispatched by ``remove-callback-service --force`` with an exclusive lock on the service, so
+    callbacks already dispatched for it finish first. Past runs keep their callback history, with
+    ``callback_service`` set to null.
+    """
+    with transaction.atomic():
+        WorkflowCallback.objects.filter(callback_service_id=callback_service_pk).delete()
+        CallbackService.objects.filter(pk=callback_service_pk).delete()
 
 
 def execute_workflow(workflow_run_pk, next_index=0, prev_task_pk=None):

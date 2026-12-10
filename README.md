@@ -46,6 +46,8 @@ Canceling an individual run leaves the recurring schedule active.
 | POST | `/pulp/api/v3/workflow/workflows/` | Create a workflow (with tasks) |
 | GET | `/pulp/api/v3/workflow/workflows/<pk>/` | Retrieve a workflow |
 | PATCH | `/pulp/api/v3/workflow/workflows/<pk>/` | Stop a workflow (body: `{"state": "canceled"}`). Removes the workflow's schedule so no further runs are created and cancels any of its runs still in progress. Idempotent: always returns 200. Only `"canceled"` is accepted as the target state. |
+| POST | `/pulp/api/v3/workflow/workflows/<pk>/add_callback/` | Attach a callback service to an existing workflow (body: `{"callback_service": "<href>", "callback_type": "<type>"}`). Returns 202 with a task. |
+| POST | `/pulp/api/v3/workflow/workflows/<pk>/remove_callback/` | Detach a callback service from an existing workflow (same body as `add_callback`). Returns 202 with a task. |
 | GET | `/pulp/api/v3/workflow/workflow-runs/` | List all runs across every workflow (filter by `workflow` to scope to a single workflow's run history). A flat convenience collection; each run's `pulp_href` points to its canonical nested URL below. |
 | GET | `/pulp/api/v3/workflow/workflows/<workflow_pk>/runs/` | List a workflow's runs |
 | GET | `/pulp/api/v3/workflow/workflows/<workflow_pk>/runs/<pk>/` | Retrieve a workflow run |
@@ -66,10 +68,17 @@ be managed by an administrator using management commands, similar to
 pulpcore's signing services. The API exposes them read-only, and they cannot be
 changed once created; to change one, remove it and add it again.
 
+Users with permission to change a workflow can attach registered callback
+services to it, either in `callbacks` when creating the workflow or later with
+the `add_callback` and `remove_callback` actions. These actions run as tasks
+that lock the workflow, so callbacks already dispatched for it finish before
+the change applies. Past runs keep their callback history after a callback is
+detached.
+
 ```bash
 pulpcore-manager add-callback-service <name> <script-path> [--domain <domain>]
 pulpcore-manager list-callback-services [--domain <domain>]
-pulpcore-manager remove-callback-service <name> [--domain <domain>]
+pulpcore-manager remove-callback-service <name> [--domain <domain>] [--force [--timeout <seconds>]]
 ```
 
 `--domain` defaults to the `default` domain.
@@ -83,7 +92,12 @@ rather than silently updating.
 own line (empty output when none exist).
 
 `remove-callback-service` deletes the row with the given name, or exits with
-an error if no such row exists or it is still attached to a workflow.
+an error if no such row exists or it is still attached to a workflow. With
+`--force`, it instead detaches the service from every workflow and then removes
+it. A forced removal runs as a task that locks the service, so it needs a
+running Pulp worker and waits (up to `--timeout`, default 300 seconds) for
+callbacks already dispatched for the service to finish. Past runs keep their
+callback history, with `callback_service` set to null.
 
 ## Design
 
