@@ -13,7 +13,13 @@ completed, failed, finished)
 A `Workflow` owns one or more `WorkflowTask` rows. Each task records the
 `task_name`, `task_args`, `task_kwargs`, and any `reserved_resources` to use
 when dispatching it. Workflows are immutable after creation: to change a
-workflow, cancel it (if it has not yet started) and create a new one.
+workflow, stop it and create a new one with a different name.
+
+## User documentation
+
+Start with [Sync and Publish a File Repository](docs/user/guides/sync-and-publish.md),
+then learn how to [schedule and manage runs](docs/user/guides/schedule-runs.md)
+or [attach a callback](docs/user/guides/callbacks.md).
 
 ## Demo
 
